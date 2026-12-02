@@ -64,6 +64,11 @@ func main() {
 	if vault.SharedClient != nil {
 		if vault.SharedClient.PerformRenewToken() {
 			go vault.SharedClient.RenewToken()
+		} else if vault.SharedClient.IsBatchToken() {
+			// Batch tokens can not be renewed by an external service. Without
+			// the renew loop, which requests a new token in this case, the
+			// operator will stop working once the token expired.
+			ctrl.Log.Info("VAULT_RENEW_TOKEN is set to \"false\", but batch Vault tokens can not be renewed by an external service. The operator will keep using the current token until it expires.")
 		}
 	} else {
 		ctrl.Log.Info("Shared client wasn't initialized, each secret must be use the vaultRole property")

@@ -94,6 +94,7 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 	vaultTokenMaxTTL := os.Getenv("VAULT_TOKEN_MAX_TTL")
 	vaultNamespace := os.Getenv("VAULT_NAMESPACE")
 	vaultPKIRenew := os.Getenv("VAULT_PKI_RENEW")
+	vaultKubernetesAudience := os.Getenv("VAULT_KUBERNETES_AUDIENCE")
 
 	// Create new Vault configuration. This configuration is used to create the
 	// API client. We set the timeout of the HTTP client to 10 seconds.
@@ -125,6 +126,21 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 		vaultRestrictNamespace = false
 	}
 
+	// The token type can be forced via the VAULT_BATCH_TOKEN environment
+	// variable. This is only required when the operator can not determine the
+	// type of the token itself, e.g. when the token does not have the
+	// permission to look itself up. If the environment variable is not set the
+	// operator detects the token type via a lookup of the token.
+	var batchTokenOverride *bool
+	if vaultBatchToken := os.Getenv("VAULT_BATCH_TOKEN"); vaultBatchToken != "" {
+		forced, err := strconv.ParseBool(vaultBatchToken)
+		if err != nil {
+			return nil, fmt.Errorf("invalid VAULT_BATCH_TOKEN environment variable: %w", err)
+		}
+
+		batchTokenOverride = &forced
+	}
+
 	// Check which authentication method should be used.
 	if vaultAuthMethod == "token" {
 		// Check the required token and the provided lease duration for the
@@ -148,13 +164,29 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 			vaultToken = string(t)
 		}
 
-		if vaultTokenLeaseDuration == "" {
+		// Set the token, which should be used for the interaction with Vault,
+		// so that the type of the token can be determined via a lookup.
+		apiClient.SetToken(vaultToken)
+
+		batchToken, tokenTTL := detectBatchToken(apiClient, batchTokenOverride)
+
+		// For batch tokens the lease duration can be omitted, because the
+		// remaining TTL of the token is returned by the lookup above.
+		var tokenLeaseDuration int
+		if vaultTokenLeaseDuration != "" {
+			tokenLeaseDuration, err = strconv.Atoi(vaultTokenLeaseDuration)
+			if err != nil {
+				return nil, err
+			}
+		} else if batchToken && tokenTTL > 0 {
+			tokenLeaseDuration = tokenTTL
+			log.WithValues("tokenLeaseDuration", tokenLeaseDuration).Info("Use the remaining TTL of the batch token as lease duration.")
+		} else {
 			return nil, fmt.Errorf("missing lease duration for vault token")
 		}
 
-		tokenLeaseDuration, err := strconv.Atoi(vaultTokenLeaseDuration)
-		if err != nil {
-			return nil, err
+		if batchToken && tokenLeaseDuration <= 0 {
+			return nil, fmt.Errorf("missing lease duration for vault token")
 		}
 
 		tokenRenewalInterval, err := strconv.ParseFloat(vaultTokenRenewalInterval, 64)
@@ -167,17 +199,42 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 			tokenRenewalRetryInterval = 30.0
 		}
 
-		// Set the token, which should be used for the interaction with Vault.
-		apiClient.SetToken(vaultToken)
+		// Batch tokens can not be renewed. If the token is loaded from a file
+		// the file can be rotated by an external process (e.g. Vault Agent),
+		// so a new token is requested by re-reading the file.
+		var requestToken RequestToken
+		if batchToken && vaultTokenPath != "" {
+			requestToken = func(c *Client) error {
+				t, err := os.ReadFile(vaultTokenPath)
+				if err != nil {
+					return err
+				}
+				if len(t) == 0 {
+					return fmt.Errorf("vault token file %s is empty", vaultTokenPath)
+				}
+
+				c.client.SetToken(string(t))
+
+				// Update the lease duration of the new token, if the remaining
+				// TTL could be determined via a lookup.
+				if _, ttl := lookupTokenInfo(c.client); ttl > 0 {
+					c.tokenLeaseDuration = ttl
+				}
+
+				return nil
+			}
+		}
 
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
 			rootVaultNamespace:        vaultNamespace,
 			restrictNamespace:         vaultRestrictNamespace,
+			requestToken:              requestToken,
 			pkiRenew:                  pkiRenew,
 		}, nil
 	}
@@ -205,10 +262,34 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 			serviceAccountTokenPath = vaultTokenPath
 		}
 
+		// The audience for the Kubernetes auth method can be specified via
+		// the VAULT_KUBERNETES_AUDIENCE environment variable. If the audience
+		// is set, the operator requests a service account token with this
+		// audience via the Kubernetes TokenRequest API for every login,
+		// instead of using the mounted service account token. This is
+		// required when the Vault role is configured with an audience,
+		// because Vault then only accepts JWTs whose aud claim contains the
+		// configured audience.
+		//
+		// The mounted service account token can be rotated by the kubelet, so
+		// the file is read on every login.
+		getKubeJWT := func() (string, error) {
+			if vaultKubernetesAudience != "" {
+				return requestServiceAccountToken(serviceAccountTokenPath, vaultKubernetesAudience)
+			}
+
+			//nolint:gosec
+			kubeToken, err := os.ReadFile(serviceAccountTokenPath)
+			if err != nil {
+				return "", err
+			}
+
+			return string(kubeToken), nil
+		}
+
 		// Read the service account token value and create a map for the
 		// authentication against Vault.
-		//nolint:gosec
-		kubeToken, err := os.ReadFile(serviceAccountTokenPath)
+		kubeToken, err := getKubeJWT()
 		if err != nil {
 			return nil, err
 		}
@@ -250,9 +331,12 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 
 		apiClient.SetToken(secret.Auth.ClientToken)
 
+		batchToken, _ := detectBatchToken(apiClient, batchTokenOverride)
+
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
@@ -260,10 +344,10 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 			rootVaultNamespace:        vaultNamespace,
 			restrictNamespace:         vaultRestrictNamespace,
 			requestToken: func(c *Client) error {
-				// Read the service account token value and create a map for the
-				// authentication against Vault again as the token might have changed.
-				//nolint:gosec
-				kubeToken, err := os.ReadFile(serviceAccountTokenPath)
+				// Request the service account token value and create a map
+				// for the authentication against Vault again as the token
+				// might have changed or expired.
+				kubeToken, err := getKubeJWT()
 				if err != nil {
 					return err
 				}
@@ -349,9 +433,12 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 
 		apiClient.SetToken(secret.Auth.ClientToken)
 
+		batchToken, _ := detectBatchToken(apiClient, batchTokenOverride)
+
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
@@ -418,9 +505,12 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 
 		apiClient.SetToken(secret.Auth.ClientToken)
 
+		batchToken, _ := detectBatchToken(apiClient, batchTokenOverride)
+
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
@@ -466,26 +556,36 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 			vaultAzureRole = "default"
 		}
 
-		// Read the service account token value and create a map for the
-		// authentication against Vault.
-		msiToken, err := msi.GetMsiToken()
-		if err != nil {
-			return nil, err
-		}
-		metadata, err := msi.GetInstanceMetadata()
-		if err != nil {
-			return nil, err
+		// The MSI token and the instance metadata are requested for every
+		// login, because they can change or expire.
+		azureLoginDataFunc := func() (map[string]any, error) {
+			msiToken, err := msi.GetMsiToken()
+			if err != nil {
+				return nil, err
+			}
+			metadata, err := msi.GetInstanceMetadata()
+			if err != nil {
+				return nil, err
+			}
+
+			data := make(map[string]any)
+			data["jwt"] = msiToken.AccessToken
+			data["role"] = vaultAzureRole
+			data["subscription_id"] = metadata.SubscriptionId
+			data["resource_group_name"] = metadata.ResourceGroupName
+			if vaultAzureIsScaleset == "true" {
+				data["vmss_name"] = metadata.VMssName
+			} else {
+				data["vm_name"] = metadata.VMName
+			}
+
+			return data, nil
 		}
 
-		data := make(map[string]any)
-		data["jwt"] = msiToken.AccessToken
-		data["role"] = vaultAzureRole
-		data["subscription_id"] = metadata.SubscriptionId
-		data["resource_group_name"] = metadata.ResourceGroupName
-		if vaultAzureIsScaleset == "true" {
-			data["vmss_name"] = metadata.VMssName
-		} else {
-			data["vm_name"] = metadata.VMName
+		// Create login data according to the Azure instance.
+		data, err := azureLoginDataFunc()
+		if err != nil {
+			return nil, err
 		}
 
 		// Authenticate against vault using the Azure Auth Method and set
@@ -513,15 +613,41 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 
 		apiClient.SetToken(secret.Auth.ClientToken)
 
+		batchToken, _ := detectBatchToken(apiClient, batchTokenOverride)
+
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
 			rootVaultNamespace:        vaultNamespace,
 			restrictNamespace:         vaultRestrictNamespace,
-			pkiRenew:                  pkiRenew,
+			requestToken: func(c *Client) error {
+				data, err := azureLoginDataFunc()
+				if err != nil {
+					return err
+				}
+
+				secret, err := apiClient.Logical().Write(vaultAzurePath+"/login", data)
+				if err != nil {
+					return err
+				} else if secret.Auth == nil {
+					return fmt.Errorf("missing authentication information")
+				}
+
+				c.client.SetToken(secret.Auth.ClientToken)
+				// Update token lease duration and renewal interval
+				c.tokenLeaseDuration = secret.Auth.LeaseDuration
+				c.tokenRenewalInterval, err = strconv.ParseFloat(vaultTokenRenewalInterval, 64)
+				if err != nil {
+					c.tokenRenewalInterval = float64(c.tokenLeaseDuration) * 0.5
+				}
+
+				return nil
+			},
+			pkiRenew: pkiRenew,
 		}, nil
 	}
 
@@ -576,9 +702,12 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 
 		apiClient.SetToken(secret.Auth.ClientToken)
 
+		batchToken, _ := detectBatchToken(apiClient, batchTokenOverride)
+
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
@@ -712,9 +841,12 @@ func CreateClient(vaultKubernetesRole string) (*Client, error) {
 
 		apiClient.SetToken(secret.Auth.ClientToken)
 
+		batchToken, _ := detectBatchToken(apiClient, batchTokenOverride)
+
 		return &Client{
 			client:                    apiClient,
 			renewToken:                renewToken,
+			batchToken:                batchToken,
 			tokenLeaseDuration:        tokenLeaseDuration,
 			tokenRenewalInterval:      tokenRenewalInterval,
 			tokenRenewalRetryInterval: tokenRenewalRetryInterval,
@@ -772,4 +904,79 @@ func setVaultIDs(idType string) string {
 	}
 
 	return string(id)
+}
+
+// detectBatchToken determines whether the token of the given API client is a
+// batch token. Batch tokens are stateless and can not be renewed by Vault, so
+// the operator must request a new token instead of renewing the current one.
+//
+// Unless the token type is forced via the VAULT_BATCH_TOKEN environment
+// variable, the operator requests the token information from Vault
+// (auth/token/lookup-self). If the lookup fails, the token is treated as a
+// service token and the operator falls back to the renewal behavior.
+//
+// The returned TTL is the remaining lifetime of the token in seconds, or 0 if
+// it could not be determined.
+func detectBatchToken(apiClient *api.Client, batchTokenOverride *bool) (bool, int) {
+	// If the token type is forced to "service" via the environment variable
+	// the lookup is skipped.
+	if batchTokenOverride != nil && !*batchTokenOverride {
+		return false, 0
+	}
+
+	isBatch, ttl := lookupTokenInfo(apiClient)
+
+	// If the token type is forced to "batch" via the environment variable the
+	// result of the lookup is ignored, except for the TTL.
+	if batchTokenOverride != nil && *batchTokenOverride {
+		return true, ttl
+	}
+
+	return isBatch, ttl
+}
+
+// lookupTokenInfo requests the information about the current token from Vault
+// and returns whether it is a batch token, together with the remaining TTL of
+// the token in seconds. If the lookup fails the token is treated as a service
+// token with an unknown TTL.
+func lookupTokenInfo(apiClient *api.Client) (bool, int) {
+	secret, err := apiClient.Auth().Token().LookupSelf()
+	if err != nil {
+		log.Error(err, "Could not look up the Vault token, assuming it is not a batch token.")
+		return false, 0
+	}
+
+	if secret == nil {
+		return false, 0
+	}
+
+	return batchTokenFromLookupData(secret.Data)
+}
+
+// batchTokenFromLookupData checks the data of a token lookup response and
+// returns whether the token is a batch token, together with the remaining TTL
+// of the token in seconds.
+func batchTokenFromLookupData(data map[string]any) (bool, int) {
+	if data == nil {
+		return false, 0
+	}
+
+	var ttl int
+	switch value := data["ttl"].(type) {
+	case json.Number:
+		if seconds, err := value.Int64(); err == nil {
+			ttl = int(seconds)
+		}
+	case int64:
+		ttl = int(value)
+	case float64:
+		ttl = int(value)
+	}
+
+	tokenType, ok := data["type"].(string)
+	if !ok {
+		return false, ttl
+	}
+
+	return tokenType == "batch", ttl
 }

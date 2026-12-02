@@ -29,6 +29,11 @@ type Client struct {
 	// when a service external to the operator renews the token itself defaults
 	// to true
 	renewToken bool
+	// batchToken indicates whether the current token is a batch token. Batch
+	// tokens are stateless and can not be renewed by Vault. Instead of
+	// renewing the token the operator requests a new token via the configured
+	// auth method, once half of the token TTL is passed.
+	batchToken bool
 	// tokenRenewalInterval is the time between two successive vault token
 	// renewals.
 	tokenRenewalInterval float64
@@ -60,16 +65,58 @@ func (c *Client) PerformRenewToken() bool {
 	return c.renewToken
 }
 
+// IsBatchToken returns whether the token used by the client is a batch token.
+func (c *Client) IsBatchToken() bool {
+	return c.batchToken
+}
+
 // RenewToken renews the provided token after the half of the lease duration is
-// passed, retrying every 30 seconds in case of errors.
+// passed, retrying every 30 seconds in case of errors. Batch tokens can not be
+// renewed by Vault, for those a new token is requested via the configured
+// auth method, once half of the token TTL is passed.
 func (c *Client) RenewToken() {
 	started := time.Now()
+	// warnedBatchToken ensures that the warning about a batch token, for which
+	// no method to request a new token is configured, is only logged once.
+	warnedBatchToken := false
 	for {
 		// Set the namespace to the value from the VAULT_NAMESPACE environment
 		// variable, because the namespace will always change, when a secret is
 		// requested.
 		if c.rootVaultNamespace != "" {
 			c.client.SetNamespace(c.rootVaultNamespace)
+		}
+
+		// Batch tokens are stateless and can not be renewed by Vault. Instead
+		// of calling the renew endpoint a new token is requested via the
+		// configured auth method, once half of the token TTL is passed.
+		if c.batchToken {
+			if c.requestToken == nil {
+				if !warnedBatchToken {
+					warnedBatchToken = true
+					log.Info("Batch Vault tokens can not be renewed and no method to request a new token is configured. The operator will keep using the current token until it expires.")
+				}
+				time.Sleep(time.Duration(c.tokenRenewalInterval) * time.Second)
+				continue
+			}
+
+			elapsed := time.Since(started).Seconds()
+			if elapsed < c.tokenRenewalInterval {
+				time.Sleep(time.Duration(c.tokenRenewalInterval-elapsed) * time.Second)
+				continue
+			}
+
+			log.Info("Request new Vault token")
+			err := c.requestToken(c)
+			if err != nil {
+				log.Error(err, "Could not request new token")
+				c.failedRenewTokenAttempts = c.failedRenewTokenAttempts + 1
+				time.Sleep(time.Duration(c.tokenRenewalRetryInterval) * time.Second)
+			} else {
+				c.failedRenewTokenAttempts = 0
+				started = time.Now()
+			}
+			continue
 		}
 
 		// Request a new token if the actual token lifetime more than the

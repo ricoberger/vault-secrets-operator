@@ -72,7 +72,11 @@ environmentVars:
 ## ensures that the Service Account included the needed rights. The default path
 ## for the Kubernets Auth method is 'auth/kubernetes', if you enabled it under
 ## another path you must change the 'kubernetesPath' value. You must also
-## provide the role which should be used for the authentication.
+## provide the role which should be used for the authentication. If the Vault
+## role is configured with an audience, set the 'kubernetesAudience' value: the
+## operator then requests a service account token with this audience via the
+## Kubernetes TokenRequest API for every login (requires the create permission
+## on the 'serviceaccounts/token' resource, which is added by the chart).
 ##
 ## If the auth method is 'token' you can specify the 'tokenPath' to read the
 ## Vault token from a mounted volume instead of an environment variable.
@@ -104,6 +108,7 @@ vault:
   tokenPath: ""
   kubernetesPath: auth/kubernetes
   kubernetesRole: vault-secrets-operator
+  kubernetesAudience: ""
   appRolePath: auth/approle
   azurePath: auth/azure
   azureRole: default

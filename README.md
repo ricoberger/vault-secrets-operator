@@ -122,6 +122,34 @@ environmentVars:
         key: VAULT_TOKEN_LEASE_DURATION
 ```
 
+##### Batch Tokens
+
+The operator supports [batch tokens](https://developer.hashicorp.com/vault/docs/concepts/tokens#batch-tokens)
+for all auth methods. Batch tokens are stateless and can not be renewed by
+Vault, so the operator does not call the renew endpoint for them. Instead it
+requests a new token via the configured auth method, once half of the token TTL
+is passed. For the token auth method with a token file (`VAULT_TOKEN_PATH`) the
+new token is requested by re-reading the file, so the token can be rotated by
+an external process (e.g. Vault Agent).
+
+The type of the token is detected automatically via the
+`auth/token/lookup-self` endpoint after the operator authenticated against
+Vault. This also works for tokens which are passed directly via `VAULT_TOKEN`
+or `VAULT_TOKEN_PATH`. For batch tokens the `VAULT_TOKEN_LEASE_DURATION`
+environment variable is optional, because the operator uses the remaining TTL
+of the token, which is returned by the lookup, to calculate the interval
+between two token requests.
+
+If the token does not have the permission to look itself up, the token type
+can be forced via the `VAULT_BATCH_TOKEN` environment variable (`"true"` for
+batch tokens, `"false"` for service tokens). Setting the variable to `"false"`
+also skips the lookup, which can be used to avoid the additional API request
+during the client initialization.
+
+> **Note**: `VAULT_RENEW_TOKEN` can not be set to `"false"` for batch tokens,
+> because an external service can not renew them. Without the token request
+> loop the operator will keep using the current token until it expires.
+
 #### Kubernetes Auth Method
 
 The recommended way to authenticate is the Kubernetes auth method, which
@@ -181,6 +209,48 @@ the Kubernetes auth method instead of the default Token auth methods.
 vault:
   authMethod: kubernetes
 ```
+
+##### Token Audience
+
+By default the operator authenticates against Vault with the service account
+token, which is mounted into the pod. This token contains the API server
+audience (`https://kubernetes.default.svc.cluster.local`) in its `aud` claim.
+If the Vault role is configured with an
+[audience](https://developer.hashicorp.com/vault/docs/auth/kubernetes#audience),
+Vault rejects these tokens with an `invalid audience` error.
+
+To support audiences the operator can request a dedicated service account
+token via the Kubernetes TokenRequest API. Set the audience via the
+`VAULT_KUBERNETES_AUDIENCE` environment variable and it must match the
+`audience` configured for the role. The token is requested before every login
+against Vault, so the operator does not need to handle the token expiration.
+
+When you deploy the operator via the Helm chart you can set the audience via
+the `vault.kubernetesAudience` value. The chart then also adds the required
+create permission for the `serviceaccounts/token` resource to the operator's
+Role:
+
+```yaml
+vault:
+  authMethod: kubernetes
+  kubernetesAudience: vault
+```
+
+```sh
+# Create a role with an audience:
+vault write auth/kubernetes/role/vault-secrets-operator \
+  bound_service_account_names="vault-secrets-operator" \
+  bound_service_account_namespaces="$VAULT_SECRETS_OPERATOR_NAMESPACE" \
+  policies=vault-secrets-operator \
+  audience=vault \
+  ttl=24h
+```
+
+> **Note:** The audience applies to every login of the operator, also for
+> secrets which specify a different Vault Role via the `vaultRole` property.
+> All roles used by the operator must either accept the same audience or must
+> be configured without an audience (in this case Vault does not validate the
+> `aud` claim of the token).
 
 #### AppRole Auth Method
 

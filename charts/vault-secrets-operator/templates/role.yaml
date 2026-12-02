@@ -94,4 +94,16 @@ rules:
   - get
   - patch
   - update
+{{- if and (eq .Values.vault.authMethod "kubernetes") .Values.vault.kubernetesAudience }}
+# Required to request service account tokens with the configured audience
+# (VAULT_KUBERNETES_AUDIENCE / vault.kubernetesAudience) via the Kubernetes
+# TokenRequest API. The tokens are used for the login against the Vault
+# Kubernetes auth method.
+- apiGroups:
+  - ""
+  resources:
+  - serviceaccounts/token
+  verbs:
+  - create
+{{- end }}
 {{ end }}
