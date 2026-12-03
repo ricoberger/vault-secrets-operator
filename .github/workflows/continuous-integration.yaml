@@ -19,9 +19,11 @@ jobs:
           - kubernetes-sharedclient
           - kubernetes-nosharedclient
           - kubernetes-namespaced
+          - kubernetes-audience
           - approle-env-vars
           - approle-no-env-vars
           - userpass
+          - token-batch
     defaults:
       run:
         shell: bash
