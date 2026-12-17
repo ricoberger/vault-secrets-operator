@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
 	"text/template"
@@ -45,6 +46,12 @@ const (
 	conditionReasonInvalidResource = "InvalidResource"
 
 	vaultsecretsFinalizer = "vaultsecrets.ricoberger.de/finalizer"
+
+	// coManagedAnnotation marks a VaultSecret whose Secret is also managed by
+	// another controller. The operator then sets no owner reference on the
+	// Secret and keeps the labels, annotations and owner references other
+	// controllers add to it.
+	coManagedAnnotation = "vaultsecrets.ricoberger.de/co-managed"
 )
 
 const (
@@ -332,8 +339,9 @@ func (r *VaultSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Set VaultSecret instance as the owner and controller
-	err = ctrl.SetControllerReference(instance, secret, r.Scheme)
+	// Set VaultSecret instance as the owner and controller, unless the Secret
+	// is co-managed
+	err = setSecretOwner(instance, secret, r.Scheme)
 	if err != nil {
 		log.Error(err, "Could not set owner reference")
 		r.updateConditions(ctx, instance, conditionReasonCreateFailed, err.Error(), metav1.ConditionFalse)
@@ -360,6 +368,10 @@ func (r *VaultSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		r.updateConditions(ctx, instance, conditionReasonCreateFailed, err.Error(), metav1.ConditionFalse)
 		return ctrl.Result{}, err
 	}
+
+	// Keep labels, annotations and owner references of other controllers, if
+	// co-managed
+	keepForeignMetadata(instance, secret, found)
 
 	// Secret already exists, update the secret
 	// Merge -> Checks the existing data keys and merge them into the updated
@@ -655,6 +667,61 @@ func newSecretForCR(cr *ricobergerdev1alpha1.VaultSecret, data map[string][]byte
 		Data: data,
 		Type: cr.Spec.Type,
 	}, nil
+}
+
+// isCoManaged reports whether another controller manages the Secret of the
+// VaultSecret too.
+func isCoManaged(cr *ricobergerdev1alpha1.VaultSecret) bool {
+	return cr.Annotations[coManagedAnnotation] == "true"
+}
+
+// setSecretOwner sets the VaultSecret as the owner and controller of the
+// Secret. A co-managed Secret gets no owner reference, because the other
+// controller may remove it, which makes both controllers update the Secret.
+func setSecretOwner(cr *ricobergerdev1alpha1.VaultSecret, secret *corev1.Secret, scheme *runtime.Scheme) error {
+	if isCoManaged(cr) {
+		return nil
+	}
+
+	return ctrl.SetControllerReference(cr, secret, scheme)
+}
+
+// keepForeignMetadata keeps the labels, annotations and owner references which
+// other controllers added to the found Secret, when the Secret is co-managed.
+// Otherwise the operator removes them on every update and the other controller
+// adds them again, so both keep updating the Secret. Values from the
+// VaultSecret win. An owner reference to the VaultSecret itself is dropped,
+// because a co-managed Secret has no owner reference of the operator.
+func keepForeignMetadata(cr *ricobergerdev1alpha1.VaultSecret, secret, found *corev1.Secret) {
+	if !isCoManaged(cr) {
+		return
+	}
+
+	secret.Labels = keepForeignEntries(secret.Labels, found.Labels)
+	secret.Annotations = keepForeignEntries(secret.Annotations, found.Annotations)
+
+	for _, ref := range found.OwnerReferences {
+		if ref.UID != cr.UID {
+			secret.OwnerReferences = append(secret.OwnerReferences, ref)
+		}
+	}
+}
+
+// keepForeignEntries returns the wanted entries plus the entries of found whose
+// keys are not wanted. Values of wanted keys win. The wanted map is not
+// modified, because it is shared with the VaultSecret.
+func keepForeignEntries(wanted, found map[string]string) map[string]string {
+	merged := maps.Clone(wanted)
+	for key, value := range found {
+		if _, ok := wanted[key]; !ok {
+			if merged == nil {
+				merged = make(map[string]string, len(found))
+			}
+			merged[key] = value
+		}
+	}
+
+	return merged
 }
 
 func mergeSecretData(newSecret, foundSecret *corev1.Secret) *corev1.Secret {

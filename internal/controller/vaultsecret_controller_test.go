@@ -7,13 +7,17 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"maps"
 	"math/big"
+	"reflect"
 	"testing"
 	"time"
 
 	ricobergerdev1alpha1 "github.com/ricoberger/vault-secrets-operator/api/v1alpha1"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // testCertPEM generates a self-signed certificate which expires at notAfter and
@@ -39,6 +43,20 @@ func testCertPEM(t *testing.T, commonName string, notAfter time.Time) []byte {
 	}
 
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// testVaultSecret returns a VaultSecret, which is co-managed when coManaged is
+// true.
+func testVaultSecret(coManaged bool) *ricobergerdev1alpha1.VaultSecret {
+	cr := &ricobergerdev1alpha1.VaultSecret{}
+	cr.Name = "example"
+	cr.Namespace = "default"
+	cr.UID = "1234"
+	if coManaged {
+		cr.Annotations = map[string]string{coManagedAnnotation: "true"}
+	}
+
+	return cr
 }
 
 // TestCertificateExpiration verifies that certificateExpiration extracts the
@@ -203,4 +221,178 @@ func TestNewSecretForCRMultiplePaths(t *testing.T) {
 			t.Errorf("firstWin = %q, want %q", got, "first")
 		}
 	})
+}
+
+// TestKeepForeignEntries verifies that labels and annotations added by other
+// controllers are kept, so the operator does not keep removing them.
+func TestKeepForeignEntries(t *testing.T) {
+	tests := []struct {
+		name   string
+		wanted map[string]string
+		found  map[string]string
+		want   map[string]string
+	}{
+		{
+			name: "both empty",
+		},
+		{
+			name:   "only wanted",
+			wanted: map[string]string{"app": "db"},
+			want:   map[string]string{"app": "db"},
+		},
+		{
+			name:  "only found",
+			found: map[string]string{"other": "x"},
+			want:  map[string]string{"other": "x"},
+		},
+		{
+			name:   "wanted value wins",
+			wanted: map[string]string{"app": "db"},
+			found:  map[string]string{"app": "old", "other": "x"},
+			want:   map[string]string{"app": "db", "other": "x"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wantedBefore := maps.Clone(tt.wanted)
+
+			got := keepForeignEntries(tt.wanted, tt.found)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("keepForeignEntries() = %v, want %v", got, tt.want)
+			}
+			if !reflect.DeepEqual(tt.wanted, wantedBefore) {
+				t.Errorf("keepForeignEntries() modified wanted: %v, before %v", tt.wanted, wantedBefore)
+			}
+		})
+	}
+}
+
+// TestSetSecretOwner verifies that the VaultSecret becomes the owner of its
+// Secret, unless another controller manages the Secret too.
+func TestSetSecretOwner(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := ricobergerdev1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	t.Run("sets the owner reference by default", func(t *testing.T) {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "default"}}
+		if err := setSecretOwner(testVaultSecret(false), secret, scheme); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		refs := secret.OwnerReferences
+		if len(refs) != 1 || refs[0].Kind != "VaultSecret" || refs[0].Name != "example" || refs[0].Controller == nil || !*refs[0].Controller {
+			t.Errorf("owner references = %+v, want the VaultSecret as controller", refs)
+		}
+	})
+
+	t.Run("sets no owner reference when co-managed", func(t *testing.T) {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "example", Namespace: "default"}}
+		if err := setSecretOwner(testVaultSecret(true), secret, scheme); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		if len(secret.OwnerReferences) != 0 {
+			t.Errorf("owner references = %+v, want none", secret.OwnerReferences)
+		}
+	})
+}
+
+// TestKeepForeignMetadata verifies that labels, annotations and owner
+// references which another controller added to the Secret are kept only for a
+// co-managed VaultSecret.
+func TestKeepForeignMetadata(t *testing.T) {
+	otherOwner := metav1.OwnerReference{APIVersion: "acid.zalan.do/v1", Kind: "postgresql", Name: "db", UID: "5678"}
+	found := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Labels:      map[string]string{"app": "old", "team": "dba"},
+		Annotations: map[string]string{"app": "old", "resize": "true"},
+		OwnerReferences: []metav1.OwnerReference{
+			otherOwner,
+			{APIVersion: "ricoberger.de/v1alpha1", Kind: "VaultSecret", Name: "example", UID: "1234"},
+		},
+	}}
+
+	tests := []struct {
+		name                string
+		coManaged           bool
+		wantLabels          map[string]string
+		wantAnnotations     map[string]string
+		wantOwnerReferences []metav1.OwnerReference
+	}{
+		{
+			name:            "replaces the metadata by default",
+			wantLabels:      map[string]string{"app": "db"},
+			wantAnnotations: map[string]string{"app": "db"},
+		},
+		{
+			name:                "keeps foreign metadata when co-managed",
+			coManaged:           true,
+			wantLabels:          map[string]string{"app": "db", "team": "dba"},
+			wantAnnotations:     map[string]string{"app": "db", "resize": "true", coManagedAnnotation: "true"},
+			wantOwnerReferences: []metav1.OwnerReference{otherOwner},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cr := testVaultSecret(tt.coManaged)
+			cr.Labels = map[string]string{"app": "db"}
+			if cr.Annotations == nil {
+				cr.Annotations = map[string]string{}
+			}
+			cr.Annotations["app"] = "db"
+			secret, err := newSecretForCR(cr, nil, nil)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			keepForeignMetadata(cr, secret, found)
+			if !reflect.DeepEqual(secret.Labels, tt.wantLabels) {
+				t.Errorf("labels = %v, want %v", secret.Labels, tt.wantLabels)
+			}
+			if !reflect.DeepEqual(secret.Annotations, tt.wantAnnotations) {
+				t.Errorf("annotations = %v, want %v", secret.Annotations, tt.wantAnnotations)
+			}
+			if !reflect.DeepEqual(secret.OwnerReferences, tt.wantOwnerReferences) {
+				t.Errorf("owner references = %+v, want %+v", secret.OwnerReferences, tt.wantOwnerReferences)
+			}
+			if _, ok := cr.Annotations["resize"]; ok {
+				t.Errorf("keepForeignMetadata() modified the VaultSecret annotations: %v", cr.Annotations)
+			}
+		})
+	}
+}
+
+// TestKeepForeignMetadataMatchesSecret verifies that the operator wants no
+// change for a co-managed Secret which already has the metadata of the
+// VaultSecret and of the other controller. This lets the operator skip the
+// update, so the two controllers stop updating the Secret in turn.
+func TestKeepForeignMetadataMatchesSecret(t *testing.T) {
+	otherOwner := metav1.OwnerReference{APIVersion: "acid.zalan.do/v1", Kind: "postgresql", Name: "db", UID: "5678"}
+	found := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Labels:          map[string]string{"app": "db", "team": "dba"},
+		Annotations:     map[string]string{"app": "db", "resize": "true", coManagedAnnotation: "true"},
+		OwnerReferences: []metav1.OwnerReference{otherOwner},
+	}}
+
+	cr := testVaultSecret(true)
+	cr.Labels = map[string]string{"app": "db"}
+	cr.Annotations["app"] = "db"
+	secret, err := newSecretForCR(cr, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	keepForeignMetadata(cr, secret, found)
+	if !reflect.DeepEqual(secret.Labels, found.Labels) {
+		t.Errorf("labels = %v, want %v", secret.Labels, found.Labels)
+	}
+	if !reflect.DeepEqual(secret.Annotations, found.Annotations) {
+		t.Errorf("annotations = %v, want %v", secret.Annotations, found.Annotations)
+	}
+	if !reflect.DeepEqual(secret.OwnerReferences, found.OwnerReferences) {
+		t.Errorf("owner references = %+v, want %+v", secret.OwnerReferences, found.OwnerReferences)
+	}
 }

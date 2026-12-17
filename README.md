@@ -873,6 +873,44 @@ metadata:
 type: Opaque
 ```
 
+### Sharing a secret with another controller
+
+By default the operator sets the `VaultSecret` as the owner of the secret and
+replaces all labels and annotations of the secret with the ones of the
+`VaultSecret`. When another controller manages the same secret too, for example
+an operator which adds its own annotations or removes owner references, both
+controllers keep updating the secret.
+
+Set the annotation `vaultsecrets.ricoberger.de/co-managed: "true"` on the
+`VaultSecret` to avoid this. The operator then:
+
+- sets no owner reference on the secret, and
+- keeps the labels, annotations and owner references which other controllers
+  add to the secret. Values from the `VaultSecret` still win.
+
+```yaml
+apiVersion: ricoberger.de/v1alpha1
+kind: VaultSecret
+metadata:
+  name: example-vaultsecret
+  annotations:
+    vaultsecrets.ricoberger.de/co-managed: "true"
+spec:
+  path: path/to/example-vaultsecret
+  type: Opaque
+```
+
+Because the secret has no owner reference to the `VaultSecret`, deleting the
+`VaultSecret` does not delete the secret. A label or annotation removed from the
+`VaultSecret` is not removed from the secret either.
+
+The operator also no longer watches the secret, and changing an annotation of
+the `VaultSecret` does not start a reconciliation. A deleted secret is only
+created again, and adding or removing the annotation only takes effect, on the
+next periodic reconciliation. So set `VAULT_RECONCILIATION_TIME` when you use
+this annotation. For a secret of the PKI engine, adding or removing the
+annotation takes effect when the certificate is renewed.
+
 ## Development
 
 After modifying the `*_types.go` file always run the following command to update
