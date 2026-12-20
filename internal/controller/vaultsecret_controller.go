@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
 	"text/template"
@@ -50,6 +51,11 @@ const (
 const (
 	kvEngine  = "kv"
 	pkiEngine = "pki"
+
+	reconcileStrategyReplace       = "Replace"
+	reconcileStrategyMerge         = "Merge"
+	reconcileStrategyMergeMetadata = "MergeMetadata"
+	reconcileStrategyMergeAll      = "MergeAll"
 )
 
 var (
@@ -332,8 +338,9 @@ func (r *VaultSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Set VaultSecret instance as the owner and controller
-	err = ctrl.SetControllerReference(instance, secret, r.Scheme)
+	// Set VaultSecret instance as the owner and controller, unless metadata
+	// merging is enabled
+	err = setSecretOwner(instance, secret, r.Scheme)
 	if err != nil {
 		log.Error(err, "Could not set owner reference")
 		r.updateConditions(ctx, instance, conditionReasonCreateFailed, err.Error(), metav1.ConditionFalse)
@@ -362,44 +369,38 @@ func (r *VaultSecretReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Secret already exists, update the secret
-	// Merge -> Checks the existing data keys and merge them into the updated
-	//          secret
-	// Replace -> Do not check the data keys and replace the secret
-	if instance.Spec.ReconcileStrategy == "Merge" {
+	// Replace       -> Replace data and metadata
+	// Merge         -> Merge existing data keys into the updated secret
+	// MergeMetadata -> Replace data, preserve foreign labels, annotations and
+	//                  owner references
+	// MergeAll      -> Merge both data keys and foreign metadata
+	mergeSecretMetadata(instance, secret, found)
+	if shouldMergeData(instance) {
 		secret = mergeSecretData(secret, found)
+	}
 
-		if secret.Type == found.Type && reflect.DeepEqual(secret.Data, found.Data) && reflect.DeepEqual(secret.Labels, found.Labels) && reflect.DeepEqual(secret.Annotations, found.Annotations) && len(instance.Status.Conditions) == 1 && instance.Status.Conditions[0].Status == metav1.ConditionTrue {
-			log.Info("Skip updating a Secret cause data no change", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
-		} else {
-			log.Info("Updating a Secret", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
-			err = r.Update(ctx, secret)
-			if err != nil {
-				log.Error(err, "Could not update secret")
-				r.updateConditions(ctx, instance, conditionReasonMergeFailed, err.Error(), metav1.ConditionFalse)
-				return ctrl.Result{}, err
-			}
-			r.updateConditions(ctx, instance, conditionReasonUpdated, "Secret was updated", metav1.ConditionTrue)
-		}
+	if secretsEqual(secret, found) && len(instance.Status.Conditions) == 1 && instance.Status.Conditions[0].Status == metav1.ConditionTrue {
+		// Skip updating the secret if there is no change to prevent
+		// unnecessary Kubernetes API calls. We still increase the total
+		// reconciliations metric and set the reconciliation status to 1, to
+		// reflect that the reconciliation was successful, even if there was
+		// no change.
+		log.Info("Skip updating a Secret cause no change", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
+		vaultSecretsReconciliationsTotal.WithLabelValues(instance.Namespace, instance.Name, string(metav1.ConditionTrue)).Inc()
+		vaultSecretsReconciliationStatus.WithLabelValues(instance.Namespace, instance.Name).Set(1)
 	} else {
-		if secret.Type == found.Type && reflect.DeepEqual(secret.Data, found.Data) && reflect.DeepEqual(secret.Labels, found.Labels) && reflect.DeepEqual(secret.Annotations, found.Annotations) && len(instance.Status.Conditions) == 1 && instance.Status.Conditions[0].Status == metav1.ConditionTrue {
-			// Skip updating the secret if there is not change to prevent
-			// unnecessary Kubernetes API calls. We still increase the total
-			// reconciliations metric and set the reconciliation status to 1, to
-			// reflect that the reconciliation was successful, even if there was
-			// no change.
-			log.Info("Skip updating a Secret cause no change", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
-			vaultSecretsReconciliationsTotal.WithLabelValues(instance.Namespace, instance.Name, string(metav1.ConditionTrue)).Inc()
-			vaultSecretsReconciliationStatus.WithLabelValues(instance.Namespace, instance.Name).Set(1)
-		} else {
-			log.Info("Updating a Secret", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
-			err = r.Update(ctx, secret)
-			if err != nil {
-				log.Error(err, "Could not update secret")
-				r.updateConditions(ctx, instance, conditionReasonUpdateFailed, err.Error(), metav1.ConditionFalse)
-				return ctrl.Result{}, err
+		log.Info("Updating a Secret", "Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name)
+		err = r.Update(ctx, secret)
+		if err != nil {
+			log.Error(err, "Could not update secret")
+			reason := conditionReasonUpdateFailed
+			if shouldMergeData(instance) {
+				reason = conditionReasonMergeFailed
 			}
-			r.updateConditions(ctx, instance, conditionReasonUpdated, "Secret was updated", metav1.ConditionTrue)
+			r.updateConditions(ctx, instance, reason, err.Error(), metav1.ConditionFalse)
+			return ctrl.Result{}, err
 		}
+		r.updateConditions(ctx, instance, conditionReasonUpdated, "Secret was updated", metav1.ConditionTrue)
 	}
 
 	// Secret updated successfully - requeue only if no version is specified
@@ -657,9 +658,80 @@ func newSecretForCR(cr *ricobergerdev1alpha1.VaultSecret, data map[string][]byte
 	}, nil
 }
 
+// shouldMergeData reports whether existing Secret data keys should be preserved
+// during reconciliation.
+func shouldMergeData(cr *ricobergerdev1alpha1.VaultSecret) bool {
+	return cr.Spec.ReconcileStrategy == reconcileStrategyMerge || cr.Spec.ReconcileStrategy == reconcileStrategyMergeAll
+}
+
+// shouldMergeMetadata reports whether labels, annotations and owner references
+// added by other controllers should be preserved on the Secret.
+func shouldMergeMetadata(cr *ricobergerdev1alpha1.VaultSecret) bool {
+	return cr.Spec.ReconcileStrategy == reconcileStrategyMergeMetadata || cr.Spec.ReconcileStrategy == reconcileStrategyMergeAll
+}
+
+// setSecretOwner sets the VaultSecret as the owner and controller of the
+// Secret. When metadata is merged, no owner reference is set because another
+// controller may manage or remove it, which would cause update loops.
+func setSecretOwner(cr *ricobergerdev1alpha1.VaultSecret, secret *corev1.Secret, scheme *runtime.Scheme) error {
+	if shouldMergeMetadata(cr) {
+		return nil
+	}
+
+	return ctrl.SetControllerReference(cr, secret, scheme)
+}
+
+// mergeSecretMetadata preserves labels, annotations and owner references added
+// by other controllers on the found Secret when metadata merging is enabled.
+// Values from the VaultSecret win. Any owner reference pointing to the
+// VaultSecret itself is dropped.
+func mergeSecretMetadata(cr *ricobergerdev1alpha1.VaultSecret, secret, found *corev1.Secret) {
+	if !shouldMergeMetadata(cr) {
+		return
+	}
+
+	secret.Labels = mergeStringMaps(secret.Labels, found.Labels)
+	secret.Annotations = mergeStringMaps(secret.Annotations, found.Annotations)
+
+	for _, ref := range found.OwnerReferences {
+		if ref.UID != cr.UID {
+			secret.OwnerReferences = append(secret.OwnerReferences, ref)
+		}
+	}
+}
+
+// mergeStringMaps returns the wanted entries plus any entries from found whose
+// keys are not present in wanted. Values in wanted win and wanted is not
+// modified.
+func mergeStringMaps(wanted, found map[string]string) map[string]string {
+	merged := maps.Clone(wanted)
+	for key, value := range found {
+		if _, ok := wanted[key]; !ok {
+			if merged == nil {
+				merged = make(map[string]string, len(found))
+			}
+			merged[key] = value
+		}
+	}
+
+	return merged
+}
+
+func secretsEqual(secret, found *corev1.Secret) bool {
+	return secret.Type == found.Type &&
+		reflect.DeepEqual(secret.Data, found.Data) &&
+		maps.Equal(secret.Labels, found.Labels) &&
+		maps.Equal(secret.Annotations, found.Annotations) &&
+		((len(secret.OwnerReferences) == 0 && len(found.OwnerReferences) == 0) ||
+			reflect.DeepEqual(secret.OwnerReferences, found.OwnerReferences))
+}
+
 func mergeSecretData(newSecret, foundSecret *corev1.Secret) *corev1.Secret {
 	for key, value := range foundSecret.Data {
 		if _, ok := newSecret.Data[key]; !ok {
+			if newSecret.Data == nil {
+				newSecret.Data = make(map[string][]byte, len(foundSecret.Data))
+			}
 			newSecret.Data[key] = value
 		}
 	}
