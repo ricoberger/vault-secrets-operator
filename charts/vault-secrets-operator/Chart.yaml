@@ -1,8 +1,7 @@
 ---
 apiVersion: v2
 name: vault-secrets-operator
-description:
-  Create Kubernetes secrets from Vault for a secure GitOps based workflow.
+description: Create Kubernetes secrets from Vault for a secure GitOps based workflow.
 type: application
-version: 3.1.10
-appVersion: v1.28.0
+version: 3.1.11
+appVersion: v1.29.0
