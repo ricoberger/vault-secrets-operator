@@ -9,6 +9,19 @@ on:
       - "*"
 
 jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Release
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          make_latest: true
+
   docker:
     name: Docker
     runs-on: ubuntu-latest
