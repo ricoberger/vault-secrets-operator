@@ -517,9 +517,20 @@ type: Opaque
 The value for `foo` stays as `YmFyCg==` which does not get base64 encoded again.
 
 It is also possible to change the default reconciliation strategy from `Replace`
-to `Merge` via the `reconcileStrategy` key in the CRD. For the default `Replace`
-strategy the complete secret is replaced. If you have an existing secret you can
-choose the `Merge` strategy to add the keys from Vault to the existing secret.
+via the `reconcileStrategy` key in the CRD:
+
+- `Replace` (default): Replaces the complete secret data and metadata.
+- `Merge`: Merges the keys from Vault into an existing secret's data (Vault
+  values win on conflicts). Metadata and owner references are still replaced.
+- `MergeMetadata`: Replaces the secret data, sets no owner reference on the
+  secret, and preserves labels, annotations and owner references added by other
+  controllers (values from the `VaultSecret` win).
+- `MergeAll`: Combines `Merge` and `MergeMetadata`, merging both secret data
+  and foreign metadata while setting no owner reference on the secret.
+
+Note that because `MergeMetadata` and `MergeAll` set no owner reference,
+deleting the `VaultSecret` does not delete the secret and a deleted secret is
+only recreated on the next periodic reconciliation (`VAULT_RECONCILIATION_TIME`).
 
 ### Creating a secret from multiple Vault paths
 

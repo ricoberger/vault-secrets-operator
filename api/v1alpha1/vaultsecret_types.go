@@ -20,10 +20,14 @@ type VaultSecretSpec struct {
 	VaultNamespace string `json:"vaultNamespace,omitempty"`
 	// ReconcileStrategy defines the strategy for reconciliation. The default
 	// value is "Replace", which replaces any existing data keys in a secret
-	// with the loaded keys from Vault. The second valid value is "Merge" which
-	// merges the loaded keys from Vault with the existing keys in a secret.
-	// Duplicated keys will be replaced with the value from Vault. Other values
-	// are not valid for this field.
+	// with the loaded keys from Vault. "Merge" merges the loaded keys from
+	// Vault with the existing keys in a secret (duplicated keys are replaced
+	// with the value from Vault). "MergeMetadata" replaces the data keys, sets
+	// no owner reference on the secret, and preserves labels, annotations and
+	// owner references added by other controllers (values from the VaultSecret
+	// win). "MergeAll" combines "Merge" and "MergeMetadata", merging both data
+	// keys and metadata while setting no owner reference on the secret. Other
+	// values are not valid for this field.
 	ReconcileStrategy string `json:"reconcileStrategy,omitempty"`
 	// Keys is an array of Keys, which should be included in the Kubernetes
 	// secret. If the Keys field is omitted all keys from the Vault secret will
